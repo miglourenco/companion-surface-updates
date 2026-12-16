@@ -1,0 +1,32 @@
+#!/bin/sh
+# Companion Surface .pkg, after the payload landed in /Library/Application Support/Companion Surface:
+# the driver into eMotion's Modules folder (eMotion loads it on its next start), the settings folder
+# every user may write (eMotion runs as the user, the installer as root), the default settings when
+# there are none yet, and the lock image folder.
+SRC="/Library/Application Support/Companion Surface/CompanionSurface_Control.bundle"
+MODULES="/Applications/Waves/eMotion LV1/Modules"
+if [ -d "$MODULES" ] && [ -d "$SRC" ]; then
+	rm -rf "$MODULES/CompanionSurface_Control.bundle"
+	ditto "$SRC" "$MODULES/CompanionSurface_Control.bundle"
+fi
+D="/Users/Shared/Companion Surface"
+mkdir -p "$D/Lock Images"
+chmod 777 "$D" "$D/Lock Images"
+if [ ! -f "$D/CompanionSurface.ini" ]; then
+	cat > "$D/CompanionSurface.ini" <<'EOF'
+; Companion Surface settings (also editable from the gear button in eMotion's Controls panel).
+[net]
+; TCP port Companion connects to.
+port=9460
+; Address to listen on (0.0.0.0 = every network card).
+bind=0.0.0.0
+; Optional password; Companion must send the same one.
+password=
+
+[log]
+; 1 = verbose protocol log in /Users/Shared/Companion Surface/companion_surface.log
+debug=0
+EOF
+	chmod 666 "$D/CompanionSurface.ini"
+fi
+exit 0

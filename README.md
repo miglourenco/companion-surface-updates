@@ -1,7 +1,123 @@
-# Companion Surface updates
+# Companion Surface
 
-Downloads and the update manifest for **Companion Surface**, the eMotion LV1 control-surface driver that lets Bitfocus Companion control a Waves LV1 over the network.
+A control-surface driver for **eMotion LV1** (Waves) that lets the Bitfocus Companion module
+[`waves-lv1`](https://github.com/bitfocus/companion-module-waves-lv1) control the desk over the
+network, in its **Companion Surface** connection mode. eMotion loads it like its own LV1 Control /
+Mackie drivers (the WMSD C API, interface version 6): `Modules\CompanionSurface_Control.dll` on
+Windows, `Modules/CompanionSurface_Control.bundle` on macOS. It appears as **Companion Surface** in
+eMotion's Controls panel.
 
-- **Installers:** see [Releases](https://github.com/miglourenco/companion-surface-updates/releases): `CompanionSurface-Setup.exe` (Windows) and `CompanionSurface-Setup.pkg` (macOS).
-- **Online updates:** when the LV1 computer has internet, the driver reads [`latest.json`](latest.json) a minute after eMotion starts and every 6 hours. A newer version shows in the driver's settings window (eMotion > Controls > Companion Surface), with **Download and install**. The driver checks the installer's SHA-256 before running it.
-- **Installing an update closes eMotion LV1.** Start it again afterwards; nothing else changes. Not during a show.
+Windows (x64) and macOS (universal: Intel and Apple Silicon), eMotion LV1 v17 (17.3 and 17.10).
+MIT licensed, see [LICENSE](LICENSE).
+
+## Install
+
+1. Download the installer from [Releases](https://github.com/miglourenco/companion-surface-updates/releases):
+   `CompanionSurface-Setup.exe` (Windows) or `CompanionSurface-Setup.pkg` (macOS).
+2. Close eMotion LV1 and run it on the computer that runs eMotion.
+   - Windows: if SmartScreen says it protected your PC, **More info** > **Run anyway** (the installer is not code-signed yet).
+   - macOS: the package is not notarized; if macOS will not open it, **System Settings > Privacy & Security > Open Anyway**.
+3. Start eMotion LV1, open the **Controls** panel, add **Companion Surface** and save.
+4. In Companion, set the `waves-lv1` connection to **Companion Surface**. The driver listens on TCP port 9460.
+
+**Online updates:** when the LV1 computer has internet, the driver reads [`latest.json`](latest.json)
+a minute after eMotion starts and every 6 hours. A newer version shows in the driver's settings
+window (eMotion > Controls > Companion Surface > gear), with **Download and install**; nothing
+installs by itself. The driver checks the installer's SHA-256 before running it. Installing closes
+eMotion LV1: start it again afterwards (not during a show). `[update] check=0` in the settings turns
+the online check off.
+
+## What it does
+
+- A TCP server (port 9460 by default, optional password) with a text protocol, one line per command.
+- Mixer controls (faders, mute, solo, sends, pan, plugin slots and parameters, rack, Talk Back...)
+  read and written through eMotion's host API, with a feedback line for every change made on the desk.
+- eMotion's shortcut functions (user keys registered on this surface and pressed through eMotion's
+  own Qt slot), and flips (sends on fader) sent to the mixer views (Mixer 1 = 0, Mixer 2 = 1,
+  All page = 27) so eMotion stays on the page it shows.
+- The Modes presets and INPUTS / MIX of each mixer view, and their names.
+- Ctrl / Alt / Shift held on the eMotion computer for Companion (`key`), as real key presses, released
+  when the client that pressed them disconnects.
+- Meters, eMotion's state signals, the session's name.
+- In eMotion itself (each can be turned off in the gear window): an image per session while eMotion is
+  locked, Ctrl+Alt + drag on a pan knob = rotation, Ctrl / Ctrl+Alt on the Mixer pages shows every
+  stereo knob's width / rotation.
+
+### How it follows eMotion updates
+
+Most of the driver uses the stable WMSD API. A few features (the Modes presets, the numbering of the
+Monitor buses in flips and sends) need eMotion internals that move between builds; the driver works
+them out at runtime instead of hard-coding them: it asks eMotion (for example the send names of
+input 1 tell where the Monitor buses start), reads the few members it needs from eMotion's own code
+and RTTI (Windows) or exported symbols (macOS), checks every value against eMotion's live objects
+and answers `err` instead of guessing. The `compat` command reports what was found and how. Its own
+work runs on background threads at the lowest priority, so it gives way to eMotion during a show.
+
+## Build: Windows
+
+Needs Visual Studio (x64 C/C++), the Qt **6.2.4** msvc2019_64 SDK in `C:\Qt\6.2.4\msvc2019_64` (the
+version eMotion ships; installed with aqtinstall), Python 3 with Pillow (tile icon) and Inno Setup 6.
+
+```
+build.cmd
+```
+
+gives `CompanionSurface_Control.dll` and `out\CompanionSurface-Setup.exe`.
+
+## Build: macOS
+
+Needs the Command Line Tools and the Qt 6.2.4 SDK
+(`aqt install-qt mac desktop 6.2.4 clang_64 --archives qtbase -O ~/Qt`). The bundle links to the Qt
+eMotion ships (`/Library/Application Support/Waves/WavesQtLibs_6.2.4`) and is signed ad hoc, like
+Waves' own driver bundles. `res/tile_png.h` is generated by `res/make_tile.py`.
+
+```
+./build_mac.sh            # out/CompanionSurface_Control.bundle
+./build_mac.sh install    # into eMotion's Modules folder (eMotion closed)
+./build_mac.sh pkg        # out/CompanionSurface-Setup.pkg (unsigned)
+```
+
+## Settings
+
+`%ProgramData%\Companion Surface\CompanionSurface.ini` (Windows) or
+`/Users/Shared/Companion Surface/CompanionSurface.ini` (macOS), written by the gear window:
+`[net] port / bind / password`, `[lock] enabled / folder / fit`,
+`[shortcuts] rotateDrag / widthView / rotateView`, `[knobs] scale`, `[update] check`,
+`[log] debug / research`.
+
+`debug=1` writes a verbose protocol log (keep it off during shows). `debug=1` or `research=1` also
+enable the research commands (`raw`, `qt`, `fn`, `uk`, `dump`, `imsend`, `modes`), which can write
+anything into eMotion; they are refused otherwise.
+
+## Protocol (short)
+
+```
+on connect   hello lv1ctl 1 <authRequired> <driverVersion>
+auth <pw>                                   -> ok auth | err auth
+setx / getx <tt> <track> <group> <secType> <secIdx> <cid> [value]
+setu / getu <mode> <tt> ...                 real-world units (mode 3)
+props <tt> <track> <group> <secType> <secIdx> <cid>
+flip <view 0|1|27> <aux> <1|0>   ·   flipto <view> <2 FX | 25 Mon> <bus> <1|0>
+modepreset [<view> <1-8>] · modenames · mixlayer [<view> <0|1>]
+key <ctrl|alt|shift> <1|0>
+meters <tt> <track> <hex mask>
+session · auxinfo · compat
+sub 0|1 · sub im 0|1|2 · sub par 0|1 · sub meters 0|1
+feedback     ctl / val / valu / props / sig / im / par / mtr lines
+```
+
+Details are in the comments of `companion_surface.c` and in the module's `src/surface-client.ts`.
+
+## Releasing
+
+`CS_VERSION` (companion_surface.c) and `AppVersion` (installer.iss) must match. Build both installers,
+create the release here with both of them, then update `latest.json` (version, notes, URLs and
+SHA-256 of both installers) last, so the drivers only see a release whose files are there.
+
+## Files
+
+`companion_surface.c` (the driver: WMSD exports, host calls, TCP server, protocol; runs on macOS over
+`cs_posix.h`), `companion_surface_qt.cpp` (everything inside eMotion's Qt GUI: settings window,
+lock image, knob views, updates), `companion_surface_mac.mm` (macOS window and key helpers),
+`companion_surface_macmodes.cpp` (Modes presets on macOS), `installer.iss` (Windows installer),
+`mac/` (bundle plist and the .pkg postinstall), `res/` (tile icon and the pan knob template).

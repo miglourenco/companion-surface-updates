@@ -1,0 +1,4 @@
+# Shell scripts run on macOS: keep LF everywhere
+*.sh text eol=lf
+mac/postinstall text eol=lf
+mac/*.plist text eol=lf
