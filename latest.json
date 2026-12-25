@@ -1,13 +1,13 @@
 {
-  "version": "0.1.33",
-  "date": "2026-11-27",
-  "notes": "eMotion LV1 17.10 beta: flips, sends to Monitors and Modes presets work; Modes presets and INPUTS / MIX on macOS too; much lighter inside eMotion.",
+  "version": "0.1.35",
+  "date": "2026-12-25",
+  "notes": "VSTHost racks take the names, colours and patch of the LV1's channels, external inserts included.",
   "windows": {
-    "url": "https://github.com/miglourenco/companion-surface-updates/releases/download/v0.1.33/CompanionSurface-Setup.exe",
-    "sha256": "d757aee0caaa36153d63970b8ab77aaee81a4a12ad08a252b8bf43b3749c7ad2"
+    "url": "https://github.com/miglourenco/companion-surface-updates/releases/download/v0.1.35/CompanionSurface-Setup.exe",
+    "sha256": "747ffe2dfced145536cf0e239bb29572dd475dbab48670110f9cbb7d4f29ac71"
   },
   "macos": {
-    "url": "https://github.com/miglourenco/companion-surface-updates/releases/download/v0.1.33/CompanionSurface-Setup.pkg",
-    "sha256": "24832eaeb58b106c324824f07534662e8be5920ee47aaeb98bc61fd4f4d6d7b2"
+    "url": "https://github.com/miglourenco/companion-surface-updates/releases/download/v0.1.35/CompanionSurface-Setup.pkg",
+    "sha256": "752b473e16bfa536534290da86a9a97cbbe1b0a4342e49a12583bccda11257bb"
   }
 }
