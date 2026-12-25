@@ -1,7 +1,7 @@
 ; Companion Surface for eMotion LV1 - Windows installer
 ; Build: ISCC.exe installer.iss  -> out\CompanionSurface-Setup.exe
 
-#define AppVersion "0.1.33"
+#define AppVersion "0.1.35"
 
 [Setup]
 AppId={{6C0E5E3A-6B39-4C71-9A7B-2F1D3C0B5A11}

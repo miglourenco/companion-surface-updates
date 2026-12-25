@@ -62,7 +62,7 @@
 #define CMD_PATH CS_SHARED_DIR "/wmsd_cmd.txt"
 #define EXPORT __attribute__((visibility("default")))
 #endif
-#define CS_VERSION "0.1.33"
+#define CS_VERSION "0.1.35"
 #define CS_SURFACE 30 // our id in eMotion's InterMapper (unused by Waves surfaces)
 #define MAX_DUMPS_PER_FN 40
 
@@ -75,6 +75,7 @@ static void **g_api;                 // -> g_apiCopy once Create ran (c[0] = Set
 static void *g_apiCopy[7];           // copy of Create arg c (which is on eMotion's stack)
 static int g_debug;                  // verbose protocol capture (ini [log] debug=1)
 static int g_research;               // research commands without the verbose log (ini [log] research=1)
+static volatile LONG g_patchVer = 1;   // + 1 when the patch, a name, a colour or an insert plugin changes: "patchver"
 static volatile LONG g_assignDirty;  // routes / assignments changed: "sig assignmentsChanged []" on the heartbeat
 
 static void net_init(void);
@@ -2686,6 +2687,254 @@ static intptr_t route_set(int srcTt, int srcTrack, int dstTt, int dstTrack, int 
 	return ((host_fn)g_api[2])(g_core, r);
 }
 
+// ---- the I/O patch, read the way MyRemote's DumpIOConnections does (MyMon 0x61010, GetIOEndpointInfo 0x61dc0):
+// every assignment (the route struct with every filter "any", host api[3] = GetMixerAssignments) with a device end:
+// track type 10 = a device's inputs (a source), 11 = a device's outputs (a destination). The caller hands over the list
+// to fill (+0x94, room at +0xa0, MyMon: 0x800 entries): without it "any" answers nothing (2026-12-25, on the desk).
+// A device end's track is a flat index: through the group counts of param 0x177f (-> group, index in it) into the device
+// list of param 0x2329 (entry +4 = index in the group, +8 = group, +0x14 name, +0x87 MAC); its sub (+0x18) = the channel.
+// The other end is a mixer track (type, track, leg); 18 = an external insert, used by the rack plugin INSM / INSS
+// (its parameter 0 = the insert's number, "inserts"). The same constants in 17.3, 17.10.62 and 17.10.79. On the
+// heartbeat, only when asked. The list is freed with free() as MyMon does (this DLL is /MD: the same CRT).
+#define PATCH_DEVLIST_SIZE 0x71a54
+#define PATCH_DEV_REC 0x978
+#define PATCH_DEV_MAX 64
+#define PATCH_DEV_LIST (4 + PATCH_DEV_MAX * PATCH_DEV_REC)
+#define PATCH_ROUTE_REC 0x61
+#define PATCH_ROUTE_ROOM 0x800
+static uint8_t g_patchGroups[0x200];
+static uint8_t *g_patchDevs; // the 0x2329 struct while a dump runs
+
+static void patch_text(char *out, size_t cap, const char *s, size_t max)
+{
+	size_t n = 0;
+	for (; n + 1 < cap && n < max && s[n]; n++)
+		out[n] = ((unsigned char)s[n] < 32 || s[n] == 127) ? ' ' : s[n];
+	out[n] = 0;
+}
+
+/** A track's colour as 0xRRGGBB (group 18, its text), -1 when it has none. */
+static long patch_colour(int tt, int track)
+{
+	char t[0x81];
+	probe_text(tt, track, 18, -1, -1, t, sizeof t);
+	return t[0] >= '0' && t[0] <= '9' ? strtol(t, NULL, 10) & 0xffffff : -1;
+}
+
+/** The device list entry of a flat device index (MyMon FUN_180124da0 + the match in GetIOEndpointInfo), NULL = none. */
+static const uint8_t *patch_device(int flat)
+{
+	const uint8_t *groups = g_patchGroups + 0x35, *devs = g_patchDevs + 0x35;
+	uint32_t ng = *(const uint32_t *)groups, nd = *(const uint32_t *)devs, start = 0;
+	if (ng > 64)
+		ng = 64;
+	if (nd > PATCH_DEV_MAX)
+		nd = PATCH_DEV_MAX;
+	for (uint32_t g = 0; g < ng; g++) {
+		const uint32_t n = *(const uint32_t *)(groups + 4 + 4 * g);
+		if ((uint32_t)flat < start + n) {
+			for (uint32_t k = 0; k < nd; k++) {
+				const uint8_t *e = devs + 4 + (size_t)k * PATCH_DEV_REC;
+				if (*(const uint32_t *)(e + 8) == g && *(const uint32_t *)(e + 4) == (uint32_t)flat - start)
+					return e;
+			}
+			return NULL;
+		}
+		start += n;
+	}
+	return NULL;
+}
+
+/** One end: "io <mac|?> <channel> <flat device index> <device name>" or "t<type> <track> <leg> <0xRRGGBB|-1> <name>",
+    tab separated, everything 0-based. */
+static void patch_endpoint(const uint8_t *ep, char *out, size_t cap)
+{
+	const int tt = *(const int32_t *)(ep + 0x08), track = *(const int32_t *)(ep + 0x0c), ch = *(const int32_t *)(ep + 0x18);
+	char raw[0x81], name[0x81], mac[0x40] = "?";
+	probe_text(tt, track, 8, -1, -1, raw, sizeof raw);
+	patch_text(name, sizeof name, raw, sizeof raw);
+	if (tt == 10 || tt == 11) {
+		const uint8_t *e = patch_device(track);
+		if (e) {
+			patch_text(mac, sizeof mac, (const char *)e + 0x87, 0x3f);
+			if (!name[0])
+				patch_text(name, 0x74, (const char *)e + 0x14, 0x73);
+		}
+		sprintf_s(out, cap, "io\t%s\t%d\t%d\t%s", mac[0] ? mac : "?", ch, track, name);
+		return;
+	}
+	sprintf_s(out, cap, "t%d\t%d\t%d\t%ld\t%s", tt, track, ch, tt == 18 ? -1L : patch_colour(tt, track), name);
+}
+
+/** The connections with a device end that match the filters (-1 = any); returns how many were sent. */
+static int patch_query(unsigned client, int srcTt, int dstTt, uint32_t *got, intptr_t *rc)
+{
+	static uint8_t r[ROUTE_SIZE + 16];
+	route_init(r);
+	*(int32_t *)(r + 0x32) = srcTt;
+	*(int32_t *)(r + 0x56) = dstTt;
+	uint8_t *room = (uint8_t *)malloc((size_t)PATCH_ROUTE_ROOM * PATCH_ROUTE_REC);
+	if (!room)
+		return 0;
+	memset(room, 0, (size_t)PATCH_ROUTE_ROOM * PATCH_ROUTE_REC);
+	for (int i = 0; i < PATCH_ROUTE_ROOM; i++) { // MyMon FUN_18003d330
+		uint8_t *e = room + (size_t)i * PATCH_ROUTE_REC;
+		route_endpoint(e, -1, -1, -1, -1, -1);
+		route_endpoint(e + 0x24, -1, -1, 0, -1, 0);
+		*(int64_t *)(e + 0x4d) = -1;
+	}
+	memcpy(r + 0x94, &room, sizeof room);
+	*(uint32_t *)(r + 0xa0) = PATCH_ROUTE_ROOM;
+	*rc = ((host_fn)g_api[3])(g_core, r);
+	uint8_t *list = NULL;
+	memcpy(&list, r + 0x94, sizeof list); // (eMotion may have put a larger one there)
+	const uint32_t n = *(const uint32_t *)(r + 0x9c), cap = *(const uint32_t *)(r + 0xa0);
+	*got = n;
+	int out = 0;
+	if (*rc == 0 && list && n <= cap && n && readable(list, (size_t)n * PATCH_ROUTE_REC)) {
+		for (uint32_t i = 0; i < n; i++) {
+			const uint8_t *e = list + (size_t)i * PATCH_ROUTE_REC;
+			const int st = *(const int32_t *)(e + 0x08), dt = *(const int32_t *)(e + 0x24 + 0x08);
+			if ((e[0x48] & 1) || (st != 10 && st != 11 && dt != 10 && dt != 11))
+				continue;
+			char a[300], b[300];
+			patch_endpoint(e, a, sizeof a);
+			patch_endpoint(e + 0x24, b, sizeof b);
+			net_reply(client, "pc\t%s\t%s", a, b);
+			out++;
+		}
+	}
+	if (list)
+		free(list);
+	return out;
+}
+
+/** "patch": "pc<TAB><source end><TAB><destination end>" lines, then "ok patch <n> ver=<patchver> ...". */
+static void patch_dump(unsigned client, int devices)
+{
+	if (!host_ok(1) || !host_ok(3) || !host_ok(5)) {
+		net_reply(client, "err no-host patch");
+		return;
+	}
+	const LONG ver = g_patchVer; // (before reading: a change meanwhile makes the client read again)
+	memset(g_patchGroups, 0, sizeof g_patchGroups);
+	*(uint64_t *)(g_patchGroups + 0x04) = 2; // struct type 2 = mixer param (MyMon FUN_18010dd70)
+	*(uint32_t *)(g_patchGroups + 0x28) = 0x177f;
+	*(int32_t *)(g_patchGroups + 0x2c) = -1;
+	g_patchGroups[0x34] = 1;
+	const intptr_t rcG = ((host_fn)g_api[5])(g_core, g_patchGroups);
+	uint8_t *dl = (uint8_t *)calloc(1, PATCH_DEVLIST_SIZE + 64);
+	if (!dl) {
+		net_reply(client, "err memory patch");
+		return;
+	}
+	*(uint64_t *)(dl + 0x04) = 2; // MyMon FUN_18010f690 + FUN_180125980 (x3 lists)
+	*(uint32_t *)(dl + 0x28) = 0x2329;
+	*(int32_t *)(dl + 0x2c) = -1;
+	dl[0x34] = 1;
+	for (int l = 0; l < 3; l++)
+		for (int k = 0; k < PATCH_DEV_MAX; k++) {
+			uint8_t *e = dl + 0x35 + (size_t)l * PATCH_DEV_LIST + 4 + (size_t)k * PATCH_DEV_REC;
+			*(int32_t *)(e + 0x00) = -1;
+			*(int64_t *)(e + 0x04) = -1;
+			*(int64_t *)(e + 0x0c) = -1;
+		}
+	dl[0x71a53] = 1;
+	const intptr_t rcD = ((host_fn)g_api[5])(g_core, dl);
+	g_patchDevs = dl;
+	uint32_t n = 0, n2 = 0;
+	intptr_t rcR = 0, rc2 = 0;
+	int out = 0, how = 0;
+	if (devices) { // "patchdev": the device list itself, to check it against the desk
+		uint32_t nd = *(const uint32_t *)(dl + 0x35);
+		for (uint32_t k = 0; k < nd && k < PATCH_DEV_MAX; k++) {
+			const uint8_t *e = dl + 0x39 + (size_t)k * PATCH_DEV_REC;
+			char name[0x74], mac[0x40];
+			patch_text(name, sizeof name, (const char *)e + 0x14, 0x73);
+			patch_text(mac, sizeof mac, (const char *)e + 0x87, 0x3f);
+			net_reply(client, "dev\t%u\t%d\t%d\t%s\t%s", k, *(const int32_t *)(e + 8), *(const int32_t *)(e + 4), mac, name);
+		}
+		const uint32_t *g = (const uint32_t *)(g_patchGroups + 0x35);
+		net_reply(client, "devgroups %u: %u %u %u %u %u %u %u %u", g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8]);
+		out = (int)nd;
+	} else {
+		out = patch_query(client, -1, -1, &n, &rcR);
+		if (!out) { // nothing for "any": from the devices, then to them
+			how = 1;
+			out = patch_query(client, 10, -1, &n, &rcR);
+			out += patch_query(client, -1, 11, &n2, &rc2);
+		}
+	}
+	g_patchDevs = NULL;
+	free(dl);
+	net_reply(client, "ok %s %d ver=%ld how=%d n=%u/%u rc=%lld/%lld/%lld/%lld", devices ? "patchdev" : "patch", out, ver, how, n, n2,
+		  (long long)rcG, (long long)rcD, (long long)rcR, (long long)rc2);
+}
+
+/** "inserts <type> <first> <count>": the external insert plugins in those tracks' racks (at most 16 tracks a time: 8
+    reads each, plus 5 per insert found): "ins <type> <track> <slot> <insert, 0-based|-1> <0xRRGGBB|-1> <name>". */
+static void patch_inserts(unsigned client, int tt, int first, int count)
+{
+	int found = 0;
+	for (int tr = first; tr < first + count; tr++)
+		for (int slot = 0; slot < 8; slot++) {
+			char t[0x81], name[0x81];
+			probe_text(tt, tr, 4, slot, 1, t, sizeof t);
+			if (strncmp(t, "INS", 3) != 0)
+				continue;
+			static uint8_t c[CTL_SIZE + 64];
+			memset(c, 0, sizeof c);
+			*(uint32_t *)(c + 0x00) = CTL_SIZE;
+			*(uint32_t *)(c + 0x24) = 0x20;
+			*(int32_t *)(c + 0x2c) = tt;
+			*(int32_t *)(c + 0x30) = tr;
+			*(int32_t *)(c + 0x34) = 4;
+			*(int32_t *)(c + 0x38) = slot;
+			*(int32_t *)(c + 0x3c) = 0; // parameter 0: the insert's number, 1-based
+			*(int32_t *)(c + 0x40) = 11;
+			const int ok = ((host_fn)g_api[1])(g_core, c) == 0;
+			probe_text(tt, tr, 8, -1, -1, t, sizeof t);
+			patch_text(name, sizeof name, t, sizeof t);
+			net_reply(client, "ins\t%d\t%d\t%d\t%d\t%ld\t%s", tt, tr, slot, ok ? (int)*(const double *)(c + 0x48) - 1 : -1, patch_colour(tt, tr), name);
+			found++;
+		}
+	net_reply(client, "ok inserts %d %d %d %d", tt, first, count, found);
+}
+
+/** What the patch display shows beside the routes changed: a name, a colour, an insert plugin put in / taken out / set to
+    another insert. Compared with what was seen last: selecting a channel sends its whole strip again. */
+static void patch_seen(const uint8_t *m, double v, const char *txt)
+{
+	static uint32_t seen[26][128][18];
+	const int tt = *(const int32_t *)(m + 0x2c), tr = *(const int32_t *)(m + 0x30), g = *(const int32_t *)(m + 0x34);
+	const int slot = *(const int32_t *)(m + 0x38), sub = *(const int32_t *)(m + 0x3c), cid = *(const int32_t *)(m + 0x40);
+	int k = -1;
+	if (tt < 0 || tt > 25 || tr < 0 || tr > 127)
+		return;
+	if (g == 8 && cid == -1)
+		k = 0;
+	else if (g == 18 && cid == -1)
+		k = 1;
+	else if (g == 4 && slot >= 0 && slot < 8 && sub == -1 && cid == 1)
+		k = 2 + slot;
+	else if (g == 4 && slot >= 0 && slot < 8 && sub == 0 && cid == 11 && strncmp(txt, "EXT", 3) == 0)
+		k = 10 + slot;
+	if (k < 0)
+		return;
+	uint32_t h = 2166136261u;
+	for (const char *q = txt; *q; q++)
+		h = (h ^ (uint8_t)*q) * 16777619u;
+	h = (h ^ (uint32_t)(int32_t)v) * 16777619u | 1u;
+	if (k >= 2 && k < 10 && strncmp(txt, "INS", 3) != 0)
+		h = 1; // any other plugin (or none): the same
+	if (seen[tt][tr][k] == h)
+		return;
+	const int first = seen[tt][tr][k] == 0 && h == 1;
+	seen[tt][tr][k] = h;
+	if (!first)
+		InterlockedIncrement(&g_patchVer);
+}
+
 static void run_user_key_function(const char *line, unsigned client)
 {
 	int action = 0, sel = -1, tt = -1, ti = -1, sender = -1;
@@ -2986,6 +3235,31 @@ static void exec_line(const char *line, unsigned client)
 			const int state = route_get(sTt, sTr, dTt, dTr, &rc);
 			net_reply(client, "route %d %d %d %d %lld %d", sTt, sTr, dTt, dTr, (long long)rc, state);
 		}
+		return;
+	}
+	// patch: the I/O patch (devices <-> mixer tracks, device to device) as MyRemote reads it - see patch_dump.
+	// patchdev: its device list. inserts <type> <first> <count>: which tracks use the external inserts.
+	// patchver: a number that changes when any of it does (cheap: poll it, then ask).
+	if (strcmp(line, "patch") == 0 || strcmp(line, "patchdev") == 0) {
+		patch_dump(client, line[5] == 'd');
+		return;
+	}
+	if (strcmp(line, "patchver") == 0) {
+		net_reply(client, "patchver %ld", g_patchVer);
+		return;
+	}
+	if (strncmp(line, "inserts ", 8) == 0) {
+		int iTt = -1, iFirst = -1, iCount = 0;
+		if (sscanf_s(line + 8, "%d %d %d", &iTt, &iFirst, &iCount) < 3 || iTt < 0 || iTt > 25 || iFirst < 0 || iFirst > 127 ||
+		    iCount < 1 || iCount > 16) {
+			net_reply(client, "err syntax %s", line);
+			return;
+		}
+		if (!host_ok(1)) {
+			net_reply(client, "err no-host %s", line);
+			return;
+		}
+		patch_inserts(client, iTt, iFirst, iCount);
 		return;
 	}
 	// ukdata: the user key definitions eMotion announced (Qt signal userKeyDataNotified), as
@@ -4121,6 +4395,7 @@ EXPORT intptr_t WMSD_ControllerDisplayUpdate(uintptr_t ctl, uintptr_t b, uintptr
 		pan_from_ctl(m);
 		char txt[0x81];
 		ctl_text(m, txt, sizeof txt);
+		patch_seen(m, v, txt);
 		net_broadcast("ctl %d %d %d %d %d %d %.9g %x %s", (int)u[0x2c / 4], (int)u[0x30 / 4], (int)u[0x34 / 4],
 			      send_sec_out((int)u[0x34 / 4], (int)u[0x38 / 4]), (int)u[0x3c / 4], (int)u[0x40 / 4], v, u[2], txt);
 	}
@@ -4269,6 +4544,7 @@ EXPORT intptr_t WMSD_MixerMessageSent(uintptr_t ctl, uintptr_t b, uintptr_t c, u
 EXPORT intptr_t WMSD_MixerAssignmentsChanged(uintptr_t ctl, uintptr_t b, uintptr_t c, uintptr_t d)
 {
 	InterlockedExchange(&g_assignDirty, 1);
+	InterlockedIncrement(&g_patchVer);
 	if (!g_debug)
 		return 0;
 	log_message("MixerAssignmentsChanged", ctl, b, c, d);
